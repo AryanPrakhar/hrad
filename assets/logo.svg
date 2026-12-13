@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-label="hrad logo: a two-colour fort">
+  <title>hrad</title>
+  <defs>
+    <path id="fort" d="M60 428 A4 4 0 0 1 64 424 H76 V164 H96 V136 H116 V164 H130 V136 H150 V164 H170 V244 H180 V262 H196 V140 H214 V110 H234 V140 H246 V110 H266 V140 H278 V110 H298 V140 H316 V262 H332 V244 H342 V164 H362 V136 H382 V164 H396 V136 H416 V164 H436 V424 H448 A4 4 0 0 1 452 428 V444 A4 4 0 0 1 448 448 H64 A4 4 0 0 1 60 444 Z"/>
+    <mask id="cut">
+      <rect width="512" height="512" fill="#fff"/>
+      <path d="M216 432 V352 a40 40 0 0 1 80 0 V432 Z" fill="#000"/>
+      <circle cx="256" cy="378" r="11" fill="#fff"/>
+      <path d="M249 382 h14 l5 30 h-24 Z" fill="#fff"/>
+      <rect x="112" y="196" width="22" height="34" rx="11" fill="#000"/>
+      <rect x="378" y="196" width="22" height="34" rx="11" fill="#000"/>
+      <rect x="245" y="196" width="22" height="40" rx="11" fill="#000"/>
+    </mask>
+    <clipPath id="right"><rect x="256" y="0" width="256" height="512"/></clipPath>
+  </defs>
+  <g mask="url(#cut)">
+    <use href="#fort" fill="#3B6EF5"/>
+    <use href="#fort" fill="#F5A524" clip-path="url(#right)"/>
+  </g>
+</svg>

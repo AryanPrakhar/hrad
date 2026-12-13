@@ -1,0 +1,20 @@
+{
+  "name": "hrad",
+  "version": "0.1.0",
+  "description": "Route heavy jobs (ffmpeg, melt, Whisper, big builds) through hrad so parallel agents share RAM, CPU and the GPU encoder without OOM-killing the desktop.",
+  "author": {
+    "name": "Aryan Prakhar",
+    "url": "https://github.com/AryanPrakhar"
+  },
+  "license": "PolyForm-Small-Business-1.0.0",
+  "keywords": [
+    "memory",
+    "oom",
+    "cgroups",
+    "systemd",
+    "ffmpeg",
+    "linux"
+  ],
+  "homepage": "https://github.com/AryanPrakhar/hrad",
+  "repository": "https://github.com/AryanPrakhar/hrad"
+}

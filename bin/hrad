@@ -1,0 +1,529 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+# hrad: run heavy jobs in capped systemd cgroups, one queue, pause-not-kill guard.
+# Runtime-only state (systemd --user transient units); nothing persists across logout.
+set -euo pipefail
+
+VERSION=0.1.0
+
+# Exit codes (sysexits.h): busy/retryable, preflight, config, disk.
+EX_USAGE=64; EX_UNAVAILABLE=69; EX_CANTCREAT=73; EX_TEMPFAIL=75; EX_CONFIG=78
+
+PREFIX=${HRAD_PREFIX:-hrad}
+if [[ ! "$PREFIX" =~ ^[A-Za-z0-9_]([A-Za-z0-9_-]*[A-Za-z0-9_])?$ ]]; then
+  echo "hrad: HRAD_PREFIX must be letters, digits, _ or - (got '$PREFIX')" >&2; exit $EX_CONFIG
+fi
+FG=$PREFIX-fg.slice
+BG=$PREFIX-bg.slice
+GUARD=$PREFIX-guard
+RUNDIR_BASE=${XDG_RUNTIME_DIR:-/tmp/hrad-$UID}
+RUNDIR=$RUNDIR_BASE/$PREFIX
+
+# Hard caps only. MemoryHigh stays infinity: throttling reads as pressure to systemd-oomd.
+FG_MAX=${HRAD_FG_MAX:-38%}
+BG_MAX=${HRAD_BG_MAX:-28%}
+FG_SWAP=${HRAD_FG_SWAP:-1G}
+BG_SWAP=${HRAD_BG_SWAP:-512M}
+JOB_SWAP=${HRAD_JOB_SWAP:-256M}
+BG_CPU_WEIGHT=${HRAD_BG_CPU_WEIGHT:-20}
+BG_IO_WEIGHT=${HRAD_BG_IO_WEIGHT:-20}
+BG_CPUS=${HRAD_BG_CPUS:-}
+RESERVE_CPUS=${HRAD_RESERVE_CPUS:-0}
+SLOTS=${HRAD_SLOTS:-1}
+HEADROOM_MB=${HRAD_HEADROOM_MB:-1500}
+DEFAULT_JOB_GB=${HRAD_DEFAULT_JOB_GB:-2}
+
+# Guard: memory thresholds in MB available; PSI thresholds are "some avg10" percent, 0 = off.
+PAUSE_MB=${HRAD_PAUSE_MB:-3000};      RESUME_MB=${HRAD_RESUME_MB:-4500}
+PAUSE_MEM_PSI=${HRAD_PAUSE_MEM_PSI:-8}; RESUME_MEM_PSI=${HRAD_RESUME_MEM_PSI:-2}
+PAUSE_CPU_PSI=${HRAD_PAUSE_CPU_PSI:-0}; RESUME_CPU_PSI=${HRAD_RESUME_CPU_PSI:-10}
+PAUSE_IO_PSI=${HRAD_PAUSE_IO_PSI:-0};   RESUME_IO_PSI=${HRAD_RESUME_IO_PSI:-5}
+PSI_SOURCE=${HRAD_PSI_SOURCE:-/proc/pressure}
+GUARD_INTERVAL=${HRAD_GUARD_INTERVAL:-2}
+MIN_PAUSE_S=${HRAD_MIN_PAUSE_S:-10}
+
+die() { local code=$1; shift; echo "hrad: $*" >&2; exit "$code"; }
+
+check_settings() {  # $1 guard|run: numeric settings must parse before any work starts
+  local v
+  [[ $SLOTS =~ ^[1-9][0-9]*$ ]] || die $EX_CONFIG "HRAD_SLOTS must be 1 or more (got '$SLOTS')"
+  if [[ $1 == run ]]; then
+    [[ $HEADROOM_MB =~ ^[0-9]+$ ]] || die $EX_CONFIG "HRAD_HEADROOM_MB must be whole MB (got '$HEADROOM_MB')"
+    [[ $DEFAULT_JOB_GB =~ ^[0-9]+(\.[0-9]+)?$ ]] || die $EX_CONFIG "HRAD_DEFAULT_JOB_GB must be a number of GB (got '$DEFAULT_JOB_GB')"
+    return 0
+  fi
+  for v in PAUSE_MB RESUME_MB MIN_PAUSE_S; do
+    [[ ${!v} =~ ^[0-9]+$ ]] || die $EX_CONFIG "HRAD_$v must be a whole number (got '${!v}')"
+  done
+  for v in PAUSE_MEM_PSI RESUME_MEM_PSI PAUSE_CPU_PSI RESUME_CPU_PSI PAUSE_IO_PSI RESUME_IO_PSI GUARD_INTERVAL; do
+    [[ ${!v} =~ ^[0-9]+(\.[0-9]+)?$ ]] || die $EX_CONFIG "HRAD_$v must be a number (got '${!v}')"
+  done
+  gt "$GUARD_INTERVAL" 0 || die $EX_CONFIG "HRAD_GUARD_INTERVAL must be above 0"
+}
+
+mkdir_private() { mkdir -m 700 "$1" 2>/dev/null || [[ -d $1 ]] || die $EX_UNAVAILABLE "cannot create $1"; }
+ensure_rundir() {  # refuses a runtime dir another user could have planted
+  mkdir_private "$RUNDIR_BASE"
+  [[ -O $RUNDIR_BASE && ! -L $RUNDIR_BASE ]] || die $EX_UNAVAILABLE "$RUNDIR_BASE is not a directory owned by you; set XDG_RUNTIME_DIR"
+  mkdir_private "$RUNDIR"; mkdir_private "$RUNDIR/queue"
+}
+is_uint() { [[ "$1" =~ ^[0-9]+$ ]]; }
+is_num() { [[ "$1" =~ ^[0-9]+(\.[0-9]+)?$ ]]; }
+gt() { awk -v a="$1" -v b="$2" 'BEGIN{exit !(a>b)}'; }
+lt() { awk -v a="$1" -v b="$2" 'BEGIN{exit !(a<b)}'; }
+
+mem_kb() { awk -v k="$1:" '$1==k {print $2}' /proc/meminfo; }
+avail_mb() { echo $(( $(mem_kb MemAvailable) / 1024 )); }
+total_mb() { echo $(( $(mem_kb MemTotal) / 1024 )); }
+
+# PSI "some avg10" for memory|cpu|io from PSI_SOURCE (dir of *.pressure files or /proc/pressure).
+psi_some() {
+  local f=$PSI_SOURCE/$1
+  [[ -r $f ]] || f=$PSI_SOURCE/$1.pressure
+  [[ -r $f ]] || { echo 0; return; }
+  awk '/^some/ {split($2,a,"="); print a[2]}' "$f"
+}
+
+unit_cg() {  # cgroup dir of a unit; a path that never exists when the unit is not loaded
+  local g; g=$(systemctl --user show -p ControlGroup --value "$1" 2>/dev/null) || true
+  if [[ -n $g ]]; then echo "/sys/fs/cgroup$g"; else echo "/nonexistent/$1"; fi
+}
+manager_cg() { echo "/sys/fs/cgroup$(systemctl --user show -p ControlGroup --value 2>/dev/null)"; }
+has_controller() { local c; c=$(manager_cg)/cgroup.controllers; [[ -r $c ]] && grep -qw "$1" "$c"; }
+
+DELEGATE_FIX="sudo mkdir -p /etc/systemd/system/user@.service.d && printf '[Service]\\nDelegate=cpu cpuset io memory pids\\n' | sudo tee /etc/systemd/system/user@.service.d/delegate.conf && sudo systemctl daemon-reload  # then log out and in"
+
+# ---- preflight -------------------------------------------------------------
+
+is_linux() { [[ $(uname -s) == Linux ]]; }
+is_cgroup2() { [[ $(stat -fc %T /sys/fs/cgroup 2>/dev/null) == cgroup2fs ]]; }
+have_tools() { command -v systemd-run >/dev/null && command -v flock >/dev/null; }
+has_user_manager() { systemctl --user show-environment >/dev/null 2>&1; }
+has_psi() { [[ -r $PSI_SOURCE/$1 || -r $PSI_SOURCE/$1.pressure ]]; }
+has_cmd() { command -v "$1" >/dev/null; }
+
+preflight() {  # fatal checks every command needs; prints the fix
+  is_linux || die $EX_UNAVAILABLE "Linux only (cgroup v2 + systemd)."
+  is_cgroup2 ||
+    die $EX_UNAVAILABLE "needs the unified cgroup v2 hierarchy at /sys/fs/cgroup (boot with systemd.unified_cgroup_hierarchy=1)."
+  have_tools || die $EX_UNAVAILABLE "needs systemd-run and flock (util-linux) on PATH."
+  has_user_manager ||
+    die $EX_UNAVAILABLE "no systemd user session reachable (is XDG_RUNTIME_DIR/DBUS_SESSION_BUS_ADDRESS set? try 'loginctl enable-linger $USER' for SSH)."
+  has_controller memory ||
+    die $EX_UNAVAILABLE "memory controller not delegated to the systemd user manager. Fix: $DELEGATE_FIX"
+}
+
+need_controller() {  # $1 controller, $2 option that needs it
+  has_controller "$1" || die $EX_CONFIG "$2 needs the '$1' cgroup controller, which is not delegated to your user manager. Fix: $DELEGATE_FIX"
+}
+
+cmd_doctor() {
+  local ok=1 c
+  # $1 level (FAIL|warn), $2 label, $3 fix, rest: predicate command
+  check() {
+    local level=$1 label=$2 fix=$3; shift 3
+    if "$@"; then printf '  ok    %s\n' "$label"; return; fi
+    printf '  %-5s %s  -> %s\n' "$level" "$label" "$fix"
+    [[ $level == FAIL ]] && ok=0
+    return 0
+  }
+  echo "hrad $VERSION doctor (prefix $PREFIX)"
+  check FAIL "Linux" "hrad is Linux only" is_linux
+  check FAIL "cgroup v2 unified hierarchy" "boot with systemd.unified_cgroup_hierarchy=1" is_cgroup2
+  check FAIL "systemd-run, flock on PATH" "install systemd and util-linux" have_tools
+  check FAIL "systemd user session" "log in graphically, or loginctl enable-linger \$USER" has_user_manager
+  check FAIL "controller memory delegated" "$DELEGATE_FIX" has_controller memory
+  check warn "controller cpu delegated (CPUWeight, --cpu-quota)" "$DELEGATE_FIX" has_controller cpu
+  check warn "controller io delegated (IOWeight, --io-max)" "$DELEGATE_FIX" has_controller io
+  check warn "controller cpuset delegated (--cpus, HRAD_BG_CPUS)" "$DELEGATE_FIX" has_controller cpuset
+  for c in memory cpu io; do check warn "PSI $PSI_SOURCE/$c" "kernel needs CONFIG_PSI=y (psi=1 on the kernel command line)" has_psi "$c"; done
+  check warn "choom (util-linux >= 2.33)" "jobs run without an OOM score bias" has_cmd choom
+  check warn "ionice" "jobs run without the idle I/O class" has_cmd ionice
+  systemctl is-active --quiet systemd-oomd 2>/dev/null && echo "  note  systemd-oomd is active; hrad never sets MemoryHigh so it does not trip it (README)"
+  if (( ok )); then echo "ready"; else echo "not ready"; return $EX_UNAVAILABLE; fi
+}
+
+# ---- slices ----------------------------------------------------------------
+
+bg_allowed_cpus() {
+  if [[ -n $BG_CPUS ]]; then echo "$BG_CPUS"; return; fi
+  local n; n=$(nproc --all)
+  is_uint "$RESERVE_CPUS" || die $EX_CONFIG "HRAD_RESERVE_CPUS must be a whole number"
+  (( RESERVE_CPUS > 0 && RESERVE_CPUS < n )) && echo "$RESERVE_CPUS-$(( n - 1 ))"
+  return 0
+}
+
+ensure_slices() {
+  local s cpus
+  for s in "$FG" "$BG"; do
+    systemctl --user is-active --quiet "$s" || systemd-run --user --scope --quiet --slice="$s" true
+  done
+  systemctl --user set-property --runtime "$FG" MemoryHigh=infinity MemoryMax="$FG_MAX" MemorySwapMax="$FG_SWAP"
+  local props=(MemoryHigh=infinity MemoryMax="$BG_MAX" MemorySwapMax="$BG_SWAP")
+  has_controller cpu && props+=(CPUWeight="$BG_CPU_WEIGHT")
+  has_controller io && props+=(IOWeight="$BG_IO_WEIGHT")
+  cpus=$(bg_allowed_cpus)
+  if [[ -n $cpus ]]; then need_controller cpuset "HRAD_BG_CPUS/HRAD_RESERVE_CPUS"; props+=(AllowedCPUs="$cpus"); fi
+  systemctl --user set-property --runtime "$BG" "${props[@]}"
+}
+
+set_frozen() {  # $1 = 1 to pause, 0 to resume; cgroup v2 freezer on the background slice
+  local cg; cg=$(unit_cg "$BG")
+  [[ -w "$cg/cgroup.freeze" ]] && echo "$1" > "$cg/cgroup.freeze"
+}
+is_frozen() { local cg; cg=$(unit_cg "$BG"); [[ -r "$cg/cgroup.freeze" && $(<"$cg/cgroup.freeze") == 1 ]]; }
+oom_kills() {  # hierarchical oom_kill count of the background slice
+  local cg; cg=$(unit_cg "$BG")
+  awk '$1=="oom_kill" {print $2; f=1} END {if (!f) print 0}' "$cg/memory.events" 2>/dev/null || echo 0
+}
+
+# ---- queue -----------------------------------------------------------------
+# Tickets are files "<seq>.<pid>.<starttime>" in $RUNDIR/queue; the lowest live ticket is next.
+
+proc_start() { awk '{print $22}' "/proc/$1/stat" 2>/dev/null || true; }
+ticket_live() {
+  local base=${1##*/} pid st; pid=${base#*.}; st=${pid#*.}; pid=${pid%%.*}
+  [[ -n $pid && $(proc_start "$pid") == "$st" ]]
+}
+queue_live() {  # prints live tickets in order, deletes stale ones
+  local t
+  for t in "$RUNDIR"/queue/*; do
+    [[ -e $t ]] || continue
+    if ticket_live "$t"; then echo "$t"; else rm -f "$t"; fi
+  done | sort
+}
+TICKET=
+enqueue() {
+  local seq
+  {
+    flock 7
+    seq=$(( $(cat "$RUNDIR/seq" 2>/dev/null || echo 0) + 1 ))
+    echo "$seq" > "$RUNDIR/seq.tmp" && mv -f "$RUNDIR/seq.tmp" "$RUNDIR/seq"
+    TICKET=$RUNDIR/queue/$(printf '%012d' "$seq").$$.$(proc_start $$)
+    printf '%s\n' "$*" > "$TICKET"
+  } 7>"$RUNDIR/queue.lock"
+}
+dequeue() { [[ -n $TICKET ]] && rm -f "$TICKET"; TICKET=; }
+
+# Try once to take a slot (fd 9) and, when wanted, the GPU lock (fd 8). Never blocks.
+try_locks() {  # $1 = 1 if --gpu
+  local i
+  for (( i = 0; i < SLOTS; i++ )); do
+    exec 9>"$RUNDIR/slot.$i.lock"
+    if flock -n 9; then
+      if [[ $1 == 1 ]]; then
+        exec 8>"$RUNDIR/gpu.lock"
+        flock -n 8 || { exec 8>&- 9>&-; BUSY="the GPU lock is held by another --gpu job"; return 1; }
+      fi
+      return 0
+    fi
+    exec 9>&-
+  done
+  BUSY="all $SLOTS background slot(s) are busy"
+  return 1
+}
+release_locks() { exec 8>&- 9>&-; }
+
+free_disk_mb() { df -Pk -- "$1" 2>/dev/null | awk 'NR==2 {print int($4/1024)}'; }
+disk_short() {  # $1 GB, $2 path; prints a reason when short
+  local free; free=$(free_disk_mb "$2")
+  [[ -n $free ]] || { echo "cannot read free space for '$2'"; return 0; }
+  if lt "$free" "$(awk -v g="$1" 'BEGIN{print g*1024}')"; then echo "only ${free} MB free on '$2', need $1 GB"; return 0; fi
+  return 1
+}
+
+# ---- commands --------------------------------------------------------------
+
+usage() {
+  cat <<EOF
+hrad $VERSION: run heavy jobs in capped cgroups with one queue and a pause-not-kill guard.
+
+usage:
+  hrad run [options] -- <command...>   background job: capped, queued, low priority
+      --wait              queue (FIFO) until a slot is free, instead of exiting 75
+      --timeout SEC       with --wait: give up after SEC seconds (exit 75)
+      --max GB            MemoryMax for this job (default: only the slice cap, $BG_MAX)
+      --gpu               also take the GPU lock (one hardware-encode job at a time)
+      --need-disk GB[:PATH]  refuse (exit 73) unless GB are free on PATH (default .)
+      --cpu-quota PCT     CPUQuota, e.g. 200 = two cores
+      --cpus LIST         AllowedCPUs, e.g. 2-7 (needs cpuset delegated)
+      --io-max RATE[:PATH]  read+write bandwidth cap on PATH's device, e.g. 50M
+      --name NAME         scope unit name suffix (shown in status)
+  hrad app [--max GB] -- <command...>  interactive app in the foreground slice, no queue
+  hrad kdenlive [file...]              Kdenlive in the foreground slice, MLT_AVFORMAT_THREADS=2
+  hrad status                          memory, PSI, slices, jobs, queue, guard
+  hrad guard | guard start | guard stop   pause background jobs under pressure
+  hrad doctor                          check the system can run hrad
+  hrad reset [--force]                 stop guard, unfreeze, remove slices and settings
+                                       (--force also kills running jobs and apps)
+
+exit codes: 64 usage, 69 system not supported, 73 not enough disk, 75 busy (retry later),
+            78 option needs a cgroup controller that is not delegated; else the job's own status
+            (137 with an "hrad: killed by memory cap" line means the job hit its cap).
+EOF
+}
+
+parse_gb() { is_num "$2" || die $EX_USAGE "$1 takes a number of GB (got '$2')"; echo "$2"; }
+
+cmd_run() {
+  local wait=0 timeout=0 max="" gpu=0 need_disk="" disk_path="." cpu_quota="" cpus="" io_max="" io_path="." name=""
+  while (( $# )); do
+    case $1 in
+      --wait) wait=1; shift ;;
+      --timeout) is_uint "${2:-}" || die $EX_USAGE "--timeout takes whole seconds"; timeout=$2; wait=1; shift 2 ;;
+      --max) max=$(parse_gb --max "${2:-}"); shift 2 ;;
+      --gpu) gpu=1; shift ;;
+      --need-disk)
+        need_disk=${2:-}; [[ $need_disk == *:* ]] && { disk_path=${need_disk#*:}; need_disk=${need_disk%%:*}; }
+        parse_gb --need-disk "$need_disk" >/dev/null; shift 2 ;;
+      --cpu-quota) cpu_quota=${2:-}; cpu_quota=${cpu_quota%\%}; [[ $cpu_quota =~ ^[1-9][0-9]*$ ]] || die $EX_USAGE "--cpu-quota takes a percentage, e.g. 200"; shift 2 ;;
+      --cpus) cpus=${2:-}; [[ $cpus =~ ^[0-9]+(-[0-9]+)?(,[0-9]+(-[0-9]+)?)*$ ]] || die $EX_USAGE "--cpus takes a CPU list like 2-7 or 0,2,4"; shift 2 ;;
+      --io-max)
+        io_max=${2:-}; [[ $io_max == *:* ]] && { io_path=${io_max#*:}; io_max=${io_max%%:*}; }
+        [[ $io_max =~ ^[0-9]+[KMGT]?$ ]] || die $EX_USAGE "--io-max takes a rate like 50M (bytes/s)"; shift 2 ;;
+      --name) name=${2:-}; [[ $name =~ ^[A-Za-z0-9_.-]+$ ]] || die $EX_USAGE "--name takes letters, digits, . _ -"; shift 2 ;;
+      --) shift; break ;;
+      -*) die $EX_USAGE "unknown option $1 (see hrad help)" ;;
+      *) break ;;
+    esac
+  done
+  (( $# )) || die $EX_USAGE "usage: hrad run [options] -- <command...>"
+  check_settings run
+  if [[ -n $io_max ]]; then
+    io_path=$(realpath -e -- "$io_path" 2>/dev/null) || die $EX_USAGE "--io-max: path '$io_path' does not exist"
+  fi
+
+  preflight
+  [[ -n $cpu_quota ]] && need_controller cpu --cpu-quota
+  [[ -n $cpus ]] && need_controller cpuset --cpus
+  [[ -n $io_max ]] && need_controller io --io-max
+  if [[ -n $need_disk ]]; then local why; why=$(disk_short "$need_disk" "$disk_path") && die $EX_CANTCREAT "$why; not starting"; fi
+
+  ensure_rundir
+  ensure_slices
+
+  # The slice cap bounds the job, so admission never waits for more than the slice can use.
+  local cap_mb job_mb need_mb
+  cap_mb=$(systemctl --user show -p MemoryMax --value "$BG" | awk '/^[0-9]+$/ {print int($1/1048576)}')
+  job_mb=$(awk -v g="${max:-$DEFAULT_JOB_GB}" 'BEGIN{print int(g*1024)}')
+  if [[ -n $cap_mb ]] && (( job_mb > cap_mb )); then
+    [[ -n $max ]] && echo "hrad: --max ${max}G is above the background slice cap (${cap_mb} MB, HRAD_BG_MAX); the job gets at most ${cap_mb} MB" >&2
+    job_mb=$cap_mb
+  fi
+  need_mb=$(( job_mb + HEADROOM_MB ))
+  local deadline=$(( SECONDS + timeout )) said=0 reason
+  BUSY=
+  trap 'dequeue' EXIT
+  trap 'dequeue; exit 130' INT
+  trap 'dequeue; exit 143' TERM
+  # Non-waiting callers may not jump an existing queue.
+  if (( !wait )) && [[ -n $(queue_live) ]]; then die $EX_TEMPFAIL "jobs are queued ahead; not starting (use --wait to queue)"; fi
+  (( wait )) && enqueue "$*"
+  while :; do
+    reason=
+    if (( wait )) && [[ $(queue_live | head -1) != "$TICKET" ]]; then
+      reason="waiting for $(( $(queue_live | grep -nxF "$TICKET" | cut -d: -f1) - 1 )) job(s) ahead"
+    elif try_locks "$gpu"; then
+      if (( $(avail_mb) < need_mb )); then
+        release_locks; reason="only $(avail_mb) MB RAM available, need $need_mb MB"
+      elif [[ -n $need_disk ]] && reason=$(disk_short "$need_disk" "$disk_path"); then
+        release_locks; dequeue; die $EX_CANTCREAT "$reason; not starting"
+      else
+        break
+      fi
+    else
+      reason=$BUSY
+    fi
+    (( wait )) || die $EX_TEMPFAIL "$reason; not starting (use --wait to queue)"
+    if (( timeout > 0 && SECONDS >= deadline )); then die $EX_TEMPFAIL "gave up after ${timeout}s: $reason"; fi
+    (( said )) || { echo "hrad: queued: $reason" >&2; said=1; }
+    sleep 1
+  done
+  dequeue
+  trap - EXIT INT TERM
+
+  local props=(-p MemorySwapMax="$JOB_SWAP")
+  [[ -n $max ]] && props+=(-p MemoryMax="${max}G")
+  [[ -n $cpu_quota ]] && props+=(-p CPUQuota="${cpu_quota}%")
+  [[ -n $cpus ]] && props+=(-p AllowedCPUs="$cpus")
+  [[ -n $io_max ]] && props+=(-p IOReadBandwidthMax="$io_path $io_max" -p IOWriteBandwidthMax="$io_path $io_max")
+  local unit=$PREFIX-job-${name:+$name-}$$
+  local wrap=()
+  command -v choom >/dev/null && wrap+=(choom -n 900 --)
+  wrap+=(nice -n 10)
+  command -v ionice >/dev/null && wrap+=(ionice -c3)
+
+  # The job inherits fds 8/9, so locks last until the wrapper and the job have both exited.
+  local before rc=0 child
+  before=$(oom_kills)
+  systemd-run --user --scope --quiet --collect --unit="$unit" --slice="$BG" "${props[@]}" "${wrap[@]}" "$@" <&0 &
+  child=$!
+  trap 'kill -TERM "$child" 2>/dev/null' INT TERM
+  while :; do
+    rc=0; wait "$child" || rc=$?
+    kill -0 "$child" 2>/dev/null || break
+  done
+  if (( rc == 137 )) && (( $(oom_kills) > before )); then
+    echo "hrad: killed by memory cap (${max:+--max ${max}G, }slice cap $BG_MAX). Retry with a larger --max, a lighter job, or fewer slots." >&2
+  fi
+  exit "$rc"
+}
+
+cmd_app() {
+  local max=""
+  while (( $# )); do
+    case $1 in
+      --max) max=$(parse_gb --max "${2:-}"); shift 2 ;;
+      --) shift; break ;;
+      -*) die $EX_USAGE "unknown option $1" ;;
+      *) break ;;
+    esac
+  done
+  (( $# )) || die $EX_USAGE "usage: hrad app [--max GB] -- <command...>"
+  preflight; ensure_slices
+  local props=()
+  [[ -n $max ]] && props+=(-p MemoryMax="${max}G")
+  local wrap=()
+  command -v choom >/dev/null && wrap+=(choom -n 300 --)
+  exec systemd-run --user --scope --quiet --collect --slice="$FG" "${props[@]}" "${wrap[@]}" "$@"
+}
+
+cmd_kdenlive() {  # its own render and proxy children share the foreground cap
+  export MLT_AVFORMAT_THREADS=${MLT_AVFORMAT_THREADS:-2}
+  cmd_app -- kdenlive "$@"
+}
+
+psi_trips() {  # $1 pause|resume; prints the reason when the condition holds
+  local a m c i; a=$(avail_mb); m=$(psi_some memory); c=$(psi_some cpu); i=$(psi_some io)
+  if [[ $1 == pause ]]; then
+    (( a < PAUSE_MB )) && { echo "available ${a} MB < ${PAUSE_MB}"; return 0; }
+    gt "$PAUSE_MEM_PSI" 0 && gt "$m" "$PAUSE_MEM_PSI" && { echo "memory PSI ${m} > ${PAUSE_MEM_PSI}"; return 0; }
+    gt "$PAUSE_CPU_PSI" 0 && gt "$c" "$PAUSE_CPU_PSI" && { echo "cpu PSI ${c} > ${PAUSE_CPU_PSI}"; return 0; }
+    gt "$PAUSE_IO_PSI" 0 && gt "$i" "$PAUSE_IO_PSI" && { echo "io PSI ${i} > ${PAUSE_IO_PSI}"; return 0; }
+    return 1
+  fi
+  (( a > RESUME_MB )) || return 1
+  lt "$m" "$RESUME_MEM_PSI" || return 1
+  { ! gt "$PAUSE_CPU_PSI" 0 || lt "$c" "$RESUME_CPU_PSI"; } || return 1
+  { ! gt "$PAUSE_IO_PSI" 0 || lt "$i" "$RESUME_IO_PSI"; } || return 1
+  echo "available ${a} MB, PSI mem/cpu/io ${m}/${c}/${i}"
+}
+
+notify() { command -v notify-send >/dev/null && notify-send "hrad guard" "$1" 2>/dev/null || true; }
+
+cmd_guard() {
+  check_settings guard; preflight; ensure_slices
+  local paused=0 since=0 why
+  echo "guard: pause below ${PAUSE_MB} MB or PSI some avg10 mem>${PAUSE_MEM_PSI} cpu>${PAUSE_CPU_PSI} io>${PAUSE_IO_PSI} (0=off), source $PSI_SOURCE"
+  echo "guard: resume above ${RESUME_MB} MB and PSI mem<${RESUME_MEM_PSI} cpu<${RESUME_CPU_PSI} io<${RESUME_IO_PSI}, after at least ${MIN_PAUSE_S}s"
+  trap 'set_frozen 0 || true; exit 0' INT TERM
+  while :; do
+    if (( !paused )) && why=$(psi_trips pause); then
+      if set_frozen 1; then
+        paused=1; since=$SECONDS
+        echo "$(date +%T) paused background jobs: $why"; notify "Paused background jobs: $why"
+      fi
+    elif (( paused && SECONDS - since >= MIN_PAUSE_S )) && why=$(psi_trips resume); then
+      set_frozen 0 || true; paused=0
+      echo "$(date +%T) resumed background jobs: $why"; notify "Resumed background jobs"
+    fi
+    sleep "$GUARD_INTERVAL"
+  done
+}
+
+cmd_guard_start() {
+  check_settings guard; preflight; ensure_slices
+  systemctl --user stop "$GUARD" 2>/dev/null || true
+  systemctl --user reset-failed "$GUARD" 2>/dev/null || true
+  local self env=() v freeze
+  self=$(readlink -f "$0")
+  freeze=$(unit_cg "$BG")/cgroup.freeze
+  for v in $(compgen -v HRAD_); do env+=(-E "$v=${!v}"); done
+  # ExecStopPost unfreezes the slice even if the guard is SIGKILLed.
+  systemd-run --user --unit="$GUARD" --quiet -p MemoryMax=64M \
+    -p ExecStopPost="/bin/sh -c 'echo 0 > $freeze || true'" \
+    "${env[@]}" "$self" guard
+  echo "guard running as $GUARD.service (logs: journalctl --user -u $GUARD -f)"
+}
+
+cmd_guard_stop() {
+  systemctl --user stop "$GUARD" 2>/dev/null || true
+  set_frozen 0 || true
+  echo "guard stopped, background jobs resumed"
+}
+
+fmt_bytes() { awk -v b="$1" 'BEGIN{ if (b ~ /^[0-9]+$/) printf "%d MB", b/1048576; else printf "%s", (b==""?"-":b) }'; }
+
+cmd_status() {
+  echo "hrad $VERSION (prefix $PREFIX)"
+  echo "RAM total $(total_mb) MB, available $(avail_mb) MB; swap free $(( $(mem_kb SwapFree) / 1024 )) MB"
+  echo "PSI some avg10: memory $(psi_some memory), cpu $(psi_some cpu), io $(psi_some io)"
+  local s cg
+  for s in "$FG" "$BG"; do
+    cg=$(unit_cg "$s")
+    if [[ -d $cg && $cg != /sys/fs/cgroup ]]; then
+      printf '%-28s using %s (max %s), oom kills %s\n' "$s" "$(fmt_bytes "$(<"$cg/memory.current")")" \
+        "$(fmt_bytes "$(systemctl --user show -p MemoryMax --value "$s")")" \
+        "$(awk '$1=="oom_kill"{print $2}' "$cg/memory.events")"
+    else
+      printf '%-28s not created yet\n' "$s"
+    fi
+  done
+  if is_frozen; then echo "background: PAUSED by guard (jobs are frozen, not killed)"; else echo "background: running"; fi
+  systemctl --user is-active --quiet "$GUARD" && echo "guard: active" || echo "guard: not running"
+  cg=$(unit_cg "$BG")
+  echo "jobs (slots $SLOTS):"
+  local d n=0 pid
+  for d in "$cg"/*.scope; do
+    [[ -d $d ]] || continue
+    pid=$(head -1 "$d/cgroup.procs" 2>/dev/null) || true
+    [[ -n $pid ]] || continue
+    printf '  %-30s %s  %s\n' "${d##*/}" "$(fmt_bytes "$(<"$d/memory.current")")" \
+      "$(tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null | cut -c1-80)"
+    n=$(( n + 1 ))
+  done
+  (( n )) || echo "  none"
+  echo "queue:"
+  local t q=0
+  if [[ -d $RUNDIR/queue ]]; then
+    while read -r t; do [[ -n $t ]] || continue; q=$(( q + 1 )); printf '  %d. %s\n' "$q" "$(cut -c1-80 "$t")"; done < <(queue_live)
+  fi
+  (( q )) || echo "  empty"
+  echo "top memory users:"
+  ps -eo rss=,comm= --sort=-rss | head -5 | awk '{printf "  %6d MB  %s\n", $1/1024, $2}'
+}
+
+cmd_reset() {
+  local force=0; [[ ${1:-} == --force ]] && force=1
+  local bg fg; bg=$(unit_cg "$BG"); fg=$(unit_cg "$FG")
+  if (( !force )) && compgen -G "$bg/*.scope" >/dev/null; then die $EX_TEMPFAIL "background jobs are running; use reset --force to kill them"; fi
+  if (( !force )) && compgen -G "$fg/*.scope" >/dev/null; then die $EX_TEMPFAIL "apps are running in the foreground slice (e.g. hrad kdenlive); close them or use reset --force"; fi
+  systemctl --user stop "$GUARD" 2>/dev/null || true
+  systemctl --user reset-failed "$GUARD" 2>/dev/null || true
+  set_frozen 0 2>/dev/null || true
+  systemctl --user stop "$FG" "$BG" "$PREFIX.slice" 2>/dev/null || true
+  systemctl --user revert "$FG" "$BG" >/dev/null 2>&1 || true
+  rm -rf "$RUNDIR"
+  echo "reset $PREFIX: guard stopped, slices removed, runtime settings reverted"
+}
+
+case "${1:-status}" in
+  run) shift; cmd_run "$@" ;;
+  app) shift; cmd_app "$@" ;;
+  kdenlive) shift; cmd_kdenlive "$@" ;;
+  status) cmd_status ;;
+  guard)
+    case "${2:-}" in
+      "") cmd_guard ;;
+      start) cmd_guard_start ;;
+      stop) cmd_guard_stop ;;
+      *) die $EX_USAGE "usage: hrad guard [start|stop]" ;;
+    esac ;;
+  guard-start) cmd_guard_start ;;
+  guard-stop) cmd_guard_stop ;;
+  doctor) cmd_doctor ;;
+  reset) shift; cmd_reset "$@" ;;
+  version|--version) echo "hrad $VERSION" ;;
+  help|-h|--help) usage ;;
+  *) usage >&2; exit $EX_USAGE ;;
+esac

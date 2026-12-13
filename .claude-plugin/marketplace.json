@@ -1,0 +1,15 @@
+{
+  "name": "hrad",
+  "description": "hrad: keeps renders, transcription and parallel AI agents from freezing or OOM-killing a Linux desktop.",
+  "owner": {
+    "name": "Aryan Prakhar",
+    "url": "https://github.com/AryanPrakhar"
+  },
+  "plugins": [
+    {
+      "name": "hrad",
+      "source": "./plugin",
+      "description": "Skill, hook and /hrad status command for the hrad resource manager."
+    }
+  ]
+}
