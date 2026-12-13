@@ -308,6 +308,9 @@ cmd_run() {
   check_settings run
   if [[ -n $io_max ]]; then
     io_path=$(realpath -e -- "$io_path" 2>/dev/null) || die $EX_USAGE "--io-max: path '$io_path' does not exist"
+    # systemd silently skips the cap when the path has no block device (tmpfs, NFS).
+    [[ -b $(findmnt -nvo SOURCE -T "$io_path" 2>/dev/null) ]] ||
+      die $EX_USAGE "--io-max: '$io_path' is not on a local disk (tmpfs/network), so no cap would apply; pass a path on the output's disk"
   fi
 
   preflight

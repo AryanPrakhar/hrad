@@ -104,7 +104,7 @@ io_works() { systemd-run --user --scope --quiet --collect -p IOWeight=100 sh -c 
 if io_delegated && io_works; then
   bg "$EM" run --io-max 10M:/ --name io -- sleep 2
   check "--io-max job starts" wait_for "scope_up io"
-  check "--io-max sets io.max" grep -q 'wbps=10485760' "$(scope_of io)/io.max"
+  check "--io-max sets io.max" grep -q 'wbps=10000000' "$(scope_of io)/io.max"
 elif io_delegated; then
   expect_rc "--io-max before re-login fails with 78" 78 "$EM" run --io-max 10M -- true
   check "the error says to log out and back in" grep -q "log out and back in" "$TMP/err"
@@ -174,6 +174,7 @@ expect_rc "run rejects a non-numeric headroom" 78 env HRAD_HEADROOM_MB=lots "$EM
 expect_rc "--max above the slice cap is admitted at the cap" 0 env HRAD_BG_MAX=256M "$EM" run --max 64 -- true
 check "it says the job gets the slice cap" grep -q "above the background slice cap" "$TMP/err"
 expect_rc "--io-max with a missing path is a usage error" 64 "$EM" run --io-max 10M:/nonexistent-hrad-path -- true
+expect_rc "--io-max on tmpfs is a usage error" 64 "$EM" run --io-max 10M:/dev/shm -- true
 mkdir -p "$TMP/decoy/bin" "$TMP/dest"
 printf '#!/bin/sh\necho decoy\n' > "$TMP/decoy/bin/hrad"
 (cd "$TMP/decoy" && PREFIX=$TMP/dest HRAD_SRC=file:///nonexistent-hrad bash < "$ROOT/install.sh") >/dev/null 2>&1

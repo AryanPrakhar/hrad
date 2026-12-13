@@ -35,7 +35,7 @@ hrad guard: freezes the background slice when free RAM or pressure crosses a lin
 | `--need-disk GB[:PATH]` | Refuse to start (exit 73) unless GB are free on PATH (default `.`). |
 | `--cpu-quota PCT` | `CPUQuota`, e.g. `200` = at most two cores. |
 | `--cpus LIST` | `AllowedCPUs`, e.g. `2-7`. Needs the cpuset controller. |
-| `--io-max RATE[:PATH]` | Read and write bandwidth cap on PATH's block device, e.g. `50M`. Needs the io controller. |
+| `--io-max RATE[:PATH]` | Read and write bandwidth cap on PATH's block device, e.g. `50M` (10^6 bytes/s). PATH defaults to the current directory and must be on a local disk, not tmpfs or a network mount. Needs the io controller. |
 | `--name NAME` | Names the job's scope, as shown in `status`. |
 
 Exit codes: the job's own status, or 64 usage, 69 system not supported, 73 not enough disk, 75 busy (retry
