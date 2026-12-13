@@ -119,7 +119,8 @@ throttling causes.
 - **I/O and cpuset controllers are often not delegated.** Ubuntu (as tested) delegates only
   `cpu memory pids` to user sessions. Then `IOWeight` is skipped, and `--io-max` and `--cpus` fail with
   exit 78. The error message includes a one-time sudo drop-in (`Delegate=cpu cpuset io memory pids`) that
-  fixes this.
+  fixes this. It takes effect at your next login: until then `hrad doctor` warns and the options still
+  exit 78.
 - **The queue is strictly first-in first-out.** A `--gpu` job waiting for the GPU also holds back non-GPU
   jobs behind it.
 - **Locks follow file descriptors.** A daemon that a job forks and leaves running keeps the slot until it

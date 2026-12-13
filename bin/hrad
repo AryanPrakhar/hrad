@@ -90,6 +90,19 @@ unit_cg() {  # cgroup dir of a unit; a path that never exists when the unit is n
 }
 manager_cg() { echo "/sys/fs/cgroup$(systemctl --user show -p ControlGroup --value 2>/dev/null)"; }
 has_controller() { local c; c=$(manager_cg)/cgroup.controllers; [[ -r $c ]] && grep -qw "$1" "$c"; }
+controller_works() {  # $1 controller; the user manager only uses controllers delegated before login
+  local prop file
+  case $1 in
+    cpu) prop=CPUWeight=100 file=cpu.weight ;;
+    io) prop=IOWeight=100 file=io.stat ;;
+    cpuset) prop=AllowedCPUs=0 file=cpuset.cpus ;;
+    *) prop=MemoryMax=infinity file=memory.max ;;
+  esac
+  # shellcheck disable=SC2016  # expands inside the job's shell
+  systemd-run --user --scope --quiet --collect -p "$prop" \
+    sh -c 'test -e "/sys/fs/cgroup$(cut -d: -f3 /proc/self/cgroup)/$1"' sh "$file" 2>/dev/null
+}
+RELOGIN_FIX="log out and back in (or reboot): systemd picks up newly delegated controllers at login"
 
 DELEGATE_FIX="sudo mkdir -p /etc/systemd/system/user@.service.d && printf '[Service]\\nDelegate=cpu cpuset io memory pids\\n' | sudo tee /etc/systemd/system/user@.service.d/delegate.conf && sudo systemctl daemon-reload  # then log out and in"
 
@@ -115,6 +128,7 @@ preflight() {  # fatal checks every command needs; prints the fix
 
 need_controller() {  # $1 controller, $2 option that needs it
   has_controller "$1" || die $EX_CONFIG "$2 needs the '$1' cgroup controller, which is not delegated to your user manager. Fix: $DELEGATE_FIX"
+  controller_works "$1" || die $EX_CONFIG "$2 needs the '$1' cgroup controller: it is delegated but not in use yet. Fix: $RELOGIN_FIX"
 }
 
 cmd_doctor() {
@@ -136,6 +150,9 @@ cmd_doctor() {
   check warn "controller cpu delegated (CPUWeight, --cpu-quota)" "$DELEGATE_FIX" has_controller cpu
   check warn "controller io delegated (IOWeight, --io-max)" "$DELEGATE_FIX" has_controller io
   check warn "controller cpuset delegated (--cpus, HRAD_BG_CPUS)" "$DELEGATE_FIX" has_controller cpuset
+  for c in cpu io cpuset; do
+    has_controller "$c" && check warn "controller $c in use by the user manager" "$RELOGIN_FIX" controller_works "$c"
+  done
   for c in memory cpu io; do check warn "PSI $PSI_SOURCE/$c" "kernel needs CONFIG_PSI=y (psi=1 on the kernel command line)" has_psi "$c"; done
   check warn "choom (util-linux >= 2.33)" "jobs run without an OOM score bias" has_cmd choom
   check warn "ionice" "jobs run without the idle I/O class" has_cmd ionice

@@ -98,10 +98,16 @@ check "cap kill is reported as such" grep -q "killed by memory cap" "$TMP/err"
 check "no shell job notice on a cap kill" bash -c "! grep -q Killed '$TMP/err'"
 
 # I/O limit needs the io controller; without it the option fails clearly.
-if grep -qw io "/sys/fs/cgroup$(systemctl --user show -p ControlGroup --value)/cgroup.controllers"; then
+io_delegated() { grep -qw io "/sys/fs/cgroup$(systemctl --user show -p ControlGroup --value)/cgroup.controllers"; }
+# shellcheck disable=SC2016  # expands inside the job's shell
+io_works() { systemd-run --user --scope --quiet --collect -p IOWeight=100 sh -c 'test -e "/sys/fs/cgroup$(cut -d: -f3 /proc/self/cgroup)/io.stat"'; }
+if io_delegated && io_works; then
   bg "$EM" run --io-max 10M:/ --name io -- sleep 2
   check "--io-max job starts" wait_for "scope_up io"
   check "--io-max sets io.max" grep -q 'wbps=10485760' "$(scope_of io)/io.max"
+elif io_delegated; then
+  expect_rc "--io-max before re-login fails with 78" 78 "$EM" run --io-max 10M -- true
+  check "the error says to log out and back in" grep -q "log out and back in" "$TMP/err"
 else
   expect_rc "--io-max without the io controller fails with 78" 78 "$EM" run --io-max 10M -- true
   check "the error says how to delegate io" grep -q "Delegate=" "$TMP/err"
