@@ -139,7 +139,7 @@ cmd_doctor() {
   for c in memory cpu io; do check warn "PSI $PSI_SOURCE/$c" "kernel needs CONFIG_PSI=y (psi=1 on the kernel command line)" has_psi "$c"; done
   check warn "choom (util-linux >= 2.33)" "jobs run without an OOM score bias" has_cmd choom
   check warn "ionice" "jobs run without the idle I/O class" has_cmd ionice
-  systemctl is-active --quiet systemd-oomd 2>/dev/null && echo "  note  systemd-oomd is active; hrad never sets MemoryHigh so it does not trip it (README)"
+  systemctl is-active --quiet systemd-oomd 2>/dev/null && echo "  note  systemd-oomd is active; hrad never sets MemoryHigh so it does not trip it (docs/reference.md)"
   if (( ok )); then echo "ready"; else echo "not ready"; return $EX_UNAVAILABLE; fi
 }
 
@@ -360,7 +360,7 @@ cmd_run() {
   child=$!
   trap 'kill -TERM "$child" 2>/dev/null' INT TERM
   while :; do
-    rc=0; wait "$child" || rc=$?
+    rc=0; wait "$child" 2>/dev/null || rc=$?
     kill -0 "$child" 2>/dev/null || break
   done
   if (( rc == 137 )) && (( $(oom_kills) > before )); then
@@ -403,7 +403,7 @@ psi_trips() {  # $1 pause|resume; prints the reason when the condition holds
     return 1
   fi
   (( a > RESUME_MB )) || return 1
-  lt "$m" "$RESUME_MEM_PSI" || return 1
+  { ! gt "$PAUSE_MEM_PSI" 0 || lt "$m" "$RESUME_MEM_PSI"; } || return 1
   { ! gt "$PAUSE_CPU_PSI" 0 || lt "$c" "$RESUME_CPU_PSI"; } || return 1
   { ! gt "$PAUSE_IO_PSI" 0 || lt "$i" "$RESUME_IO_PSI"; } || return 1
   echo "available ${a} MB, PSI mem/cpu/io ${m}/${c}/${i}"

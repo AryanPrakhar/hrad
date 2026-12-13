@@ -95,6 +95,7 @@ expect_rc "job exit status passes through" 3 "$EM" run -- sh -c 'exit 3'
 check "stdin reaches the job" test "$(echo hello | "$EM" run -- cat)" = hello
 HRAD_JOB_SWAP=0 expect_rc "job over --max is OOM-killed" 137 "$EM" run --max 0.05 -- python3 -c 'b = bytearray(300 * 1024 * 1024)'
 check "cap kill is reported as such" grep -q "killed by memory cap" "$TMP/err"
+check "no shell job notice on a cap kill" bash -c "! grep -q Killed '$TMP/err'"
 
 # I/O limit needs the io controller; without it the option fails clearly.
 if grep -qw io "/sys/fs/cgroup$(systemctl --user show -p ControlGroup --value)/cgroup.controllers"; then
@@ -135,7 +136,14 @@ check "guard service pauses" wait_for frozen 50
 systemctl --user kill -s KILL "$HRAD_PREFIX-guard.service"
 check "a SIGKILLed guard still unfreezes (ExecStopPost)" wait_for "! frozen" 50
 "$EM" guard stop >/dev/null 2>&1
-unset HRAD_PSI_SOURCE HRAD_PAUSE_MB HRAD_RESUME_MB HRAD_PAUSE_CPU_PSI HRAD_PAUSE_IO_PSI
+# Memory PSI off (0): a high memory reading must not hold jobs paused.
+export HRAD_PAUSE_MEM_PSI=0; psi memory 5.00; psi cpu 70.00; psi io 0.00
+"$EM" guard >"$TMP/guard2.log" 2>&1 & GUARD_PID=$!; PIDS+=("$GUARD_PID")
+check "cpu PSI pauses with memory PSI off" wait_for frozen 30
+psi cpu 0.00
+check "memory PSI off does not block resume" wait_for "! frozen" 30
+kill "$GUARD_PID"; wait "$GUARD_PID" 2>/dev/null
+unset HRAD_PSI_SOURCE HRAD_PAUSE_MB HRAD_RESUME_MB HRAD_PAUSE_CPU_PSI HRAD_PAUSE_IO_PSI HRAD_PAUSE_MEM_PSI
 
 # Kdenlive preset: foreground slice, MLT threads, arguments passed through.
 mkdir -p "$TMP/fakebin"
